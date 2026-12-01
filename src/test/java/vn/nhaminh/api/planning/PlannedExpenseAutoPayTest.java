@@ -44,7 +44,7 @@ class PlannedExpenseAutoPayTest {
             mock(SavingsContributionRepository.class), mock(ExpenseCategoryRepository.class),
             mock(SpendingTargetRepository.class), transactionRepository, transactionService,
             mock(GoldPurchaseRepository.class), mock(vn.nhaminh.api.loan.LoanRepository.class),
-            mock(vn.nhaminh.api.loan.LoanRepaymentRepository.class));
+            mock(vn.nhaminh.api.loan.LoanRepaymentRepository.class), mock(vn.nhaminh.api.loan.LoanService.class));
 
     private final Family family = new Family("Nhà mình");
     private final User mom = new User("me", "Mẹ", null, null, "x", true);

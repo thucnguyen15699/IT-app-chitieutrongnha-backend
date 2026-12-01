@@ -13,8 +13,11 @@ import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.server.ResponseStatusException;
 import vn.nhaminh.api.family.CurrentFamilyService;
 import vn.nhaminh.api.family.Family;
+import vn.nhaminh.api.loan.Loan;
+import vn.nhaminh.api.loan.LoanRepayment;
 import vn.nhaminh.api.loan.LoanRepaymentRepository;
 import vn.nhaminh.api.loan.LoanRepository;
+import vn.nhaminh.api.loan.LoanService;
 import vn.nhaminh.api.planning.PlanningDtos.ContributionRequest;
 import vn.nhaminh.api.planning.PlanningDtos.ContributionView;
 import vn.nhaminh.api.planning.PlanningDtos.PlannedExpenseRequest;
@@ -47,6 +50,7 @@ public class PlanningService {
     private final GoldPurchaseRepository goldPurchaseRepository;
     private final LoanRepository loanRepository;
     private final LoanRepaymentRepository loanRepaymentRepository;
+    private final LoanService loanService;
 
     public PlanningService(
             CurrentFamilyService currentFamily,
@@ -59,7 +63,8 @@ public class PlanningService {
             TransactionService transactionService,
             GoldPurchaseRepository goldPurchaseRepository,
             LoanRepository loanRepository,
-            LoanRepaymentRepository loanRepaymentRepository) {
+            LoanRepaymentRepository loanRepaymentRepository,
+            LoanService loanService) {
         this.currentFamily = currentFamily;
         this.plannedRepository = plannedRepository;
         this.goalRepository = goalRepository;
@@ -71,6 +76,7 @@ public class PlanningService {
         this.goldPurchaseRepository = goldPurchaseRepository;
         this.loanRepository = loanRepository;
         this.loanRepaymentRepository = loanRepaymentRepository;
+        this.loanService = loanService;
     }
 
     // ================= Khoản sắp phải chi =================
@@ -87,27 +93,38 @@ public class PlanningService {
     public PlannedExpenseView createPlanned(String username, PlannedExpenseRequest request) {
         User user = currentFamily.findUser(username);
         Family family = currentFamily.findFamily(user);
-        PlannedExpense planned = plannedRepository.save(new PlannedExpense(
-                family,
-                findExpenseCategory(family, request.categoryId()),
-                findTarget(family, request.targetId()),
-                user,
-                request.amount(),
-                request.note().trim(),
-                request.dueOn()));
-        return toView(planned);
+        PlannedExpense planned;
+        if (request.loanId() != null) {
+            Loan loan = findLoanToRepay(family, request, null);
+            planned = new PlannedExpense(family, null, null, loan, user, request.amount(), request.note().trim(), request.dueOn());
+        } else {
+            planned = new PlannedExpense(
+                    family,
+                    findExpenseCategory(family, request.categoryId()),
+                    findTarget(family, request.targetId()),
+                    user,
+                    request.amount(),
+                    request.note().trim(),
+                    request.dueOn());
+        }
+        return toView(plannedRepository.save(planned));
     }
 
     @Transactional
     public PlannedExpenseView updatePlanned(String username, Long id, PlannedExpenseRequest request) {
         Family family = currentFamily.findFamily(username);
         PlannedExpense planned = findPendingPlanned(family, id);
-        planned.update(
-                findExpenseCategory(family, request.categoryId()),
-                findTarget(family, request.targetId()),
-                request.amount(),
-                request.note().trim(),
-                request.dueOn());
+        if (request.loanId() != null) {
+            Loan loan = findLoanToRepay(family, request, planned.getId());
+            planned.update(null, null, loan, request.amount(), request.note().trim(), request.dueOn());
+        } else {
+            planned.update(
+                    findExpenseCategory(family, request.categoryId()),
+                    findTarget(family, request.targetId()),
+                    request.amount(),
+                    request.note().trim(),
+                    request.dueOn());
+        }
         return toView(planned);
     }
 
@@ -130,6 +147,13 @@ public class PlanningService {
         if (planned == null || planned.getStatus() != PlannedExpense.Status.PENDING || planned.getDueOn().isAfter(today)) {
             return false;
         }
+        if (planned.isLoanRepayment()) {
+            // Khoản trả nợ: ghi lần trả vào khoản vay (ngày trả = ngày hạn) → tổng nợ giảm.
+            LoanRepayment repayment = loanService.recordRepayment(
+                    planned.getCreatedBy(), planned.getLoan(), planned.getAmount(), planned.getDueOn(), planned.getDescription());
+            planned.markRepaid(repayment);
+            return true;
+        }
         TransactionView transaction = transactionService.createInFamily(
                 planned.getCreatedBy(),
                 planned.getFamily(),
@@ -145,11 +169,23 @@ public class PlanningService {
         return true;
     }
 
-    /** Bấm "Đã chi": tạo giao dịch chi thật vào hôm nay và đánh dấu khoản dự kiến là đã chi. */
+    /**
+     * Bấm "Đã chi" / "Đã trả" (vào hôm nay):
+     * - Khoản chi tiêu thường: tạo giao dịch chi thật.
+     * - Khoản trả nợ: ghi một lần trả nợ vào khoản vay đã chọn, tổng nợ giảm tương ứng.
+     * Khoản dự kiến được đánh dấu đã chi.
+     */
     @Transactional
-    public TransactionView payPlanned(String username, Long id) {
+    public PlannedExpenseView payPlanned(String username, Long id) {
         Family family = currentFamily.findFamily(username);
         PlannedExpense planned = findPendingPlanned(family, id);
+        if (planned.isLoanRepayment()) {
+            User user = currentFamily.findUser(username);
+            LoanRepayment repayment = loanService.recordRepayment(
+                    user, planned.getLoan(), planned.getAmount(), LocalDate.now(), planned.getDescription());
+            planned.markRepaid(repayment);
+            return toView(planned);
+        }
         TransactionView transaction = transactionService.create(username, new TransactionRequest(
                 TransactionType.EXPENSE,
                 planned.getCategory().getId(),
@@ -158,7 +194,7 @@ public class PlanningService {
                 LocalDate.now(),
                 planned.getTarget() == null ? null : planned.getTarget().getId()));
         planned.markPaid(transactionRepository.getReferenceById(transaction.id()));
-        return transaction;
+        return toView(planned);
     }
 
     // ================= Tiết kiệm =================
@@ -278,12 +314,42 @@ public class PlanningService {
         return planned;
     }
 
+    /**
+     * Khoản vay được chọn để lên lịch trả: phải thuộc gia đình, còn nợ, hạn trả không trước ngày vay,
+     * và số tiền không vượt quá phần nợ chưa được lên lịch trả (trừ khoản đang sửa).
+     */
+    private Loan findLoanToRepay(Family family, PlannedExpenseRequest request, Long editingId) {
+        Loan loan = loanService.findLoan(family, request.loanId());
+        if (request.dueOn().isBefore(loan.getBorrowedOn())) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Hạn trả không được trước ngày vay.");
+        }
+        BigDecimal remaining = loanService.remainingOf(loan);
+        if (remaining.signum() <= 0) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "Khoản vay này đã trả hết rồi.");
+        }
+        BigDecimal scheduled = plannedRepository.sumPendingByLoan(loan.getId(), editingId == null ? -1L : editingId);
+        BigDecimal available = remaining.subtract(scheduled);
+        if (request.amount().compareTo(available) > 0) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, available.signum() <= 0
+                    ? "Số nợ còn lại của khoản vay này đã được lên lịch trả hết."
+                    : "Số tiền trả lớn hơn số nợ còn lại chưa lên lịch (" + money(available) + ").");
+        }
+        return loan;
+    }
+
+    private static String money(BigDecimal value) {
+        return String.format("%,d đ", value.setScale(0, java.math.RoundingMode.HALF_UP).longValue()).replace(',', '.');
+    }
+
     private SavingsGoal findGoal(Family family, Long id) {
         return goalRepository.findByIdAndFamily_Id(id, family.getId())
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Không tìm thấy mục tiết kiệm."));
     }
 
     private ExpenseCategory findExpenseCategory(Family family, Long categoryId) {
+        if (categoryId == null) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Cần chọn danh mục chi.");
+        }
         ExpenseCategory category = categoryRepository.findWithFamilyById(categoryId)
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.BAD_REQUEST, "Danh mục không tồn tại."));
         Long ownerId = category.getFamily() == null ? null : category.getFamily().getId();
@@ -325,16 +391,20 @@ public class PlanningService {
 
     private static PlannedExpenseView toView(PlannedExpense planned) {
         SpendingTarget target = planned.getTarget();
+        ExpenseCategory category = planned.getCategory();
+        Loan loan = planned.getLoan();
         return new PlannedExpenseView(
                 planned.getId(),
-                planned.getCategory().getId(),
-                planned.getCategory().getName(),
+                category == null ? null : category.getId(),
+                loan != null ? "Trả nợ" : category == null ? "" : category.getName(),
                 target == null ? null : target.getId(),
                 target == null ? "Cả nhà" : target.getName(),
                 planned.getAmount(),
                 planned.getDescription(),
                 planned.getDueOn(),
-                planned.getDueOn().isBefore(LocalDate.now()));
+                planned.getDueOn().isBefore(LocalDate.now()),
+                loan == null ? null : loan.getId(),
+                loan == null ? null : loan.getLenderName());
     }
 
     private SavingsGoalView toView(SavingsGoal goal, BigDecimal saved) {

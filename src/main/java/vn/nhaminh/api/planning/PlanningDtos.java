@@ -14,13 +14,23 @@ public final class PlanningDtos {
 
     // ----- Khoản sắp phải chi -----
 
+    /**
+     * loanId có giá trị → khoản trả nợ cho khoản vay đó (không cần categoryId/targetId).
+     * loanId trống → khoản chi tiêu thường, bắt buộc có categoryId.
+     */
     public record PlannedExpenseRequest(
-            @NotNull Long categoryId,
+            Long categoryId,
             Long targetId,
             @NotNull @DecimalMin("0.01") @Digits(integer = 13, fraction = 2) BigDecimal amount,
             @NotBlank @Size(max = 500) String note,
-            @NotNull LocalDate dueOn) {}
+            @NotNull LocalDate dueOn,
+            Long loanId) {
+        public PlannedExpenseRequest(Long categoryId, Long targetId, BigDecimal amount, String note, LocalDate dueOn) {
+            this(categoryId, targetId, amount, note, dueOn, null);
+        }
+    }
 
+    /** loanId/loanName chỉ có với khoản trả nợ; khi đó categoryId trống, categoryName = "Trả nợ". */
     public record PlannedExpenseView(
             Long id,
             Long categoryId,
@@ -30,7 +40,9 @@ public final class PlanningDtos {
             BigDecimal amount,
             String note,
             LocalDate dueOn,
-            boolean overdue) {}
+            boolean overdue,
+            Long loanId,
+            String loanName) {}
 
     // ----- Tiết kiệm -----
 

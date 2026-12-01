@@ -47,6 +47,7 @@ class PlanningServiceTest {
     @Mock private GoldPurchaseRepository goldPurchaseRepository;
     @Mock private vn.nhaminh.api.loan.LoanRepository loanRepository;
     @Mock private vn.nhaminh.api.loan.LoanRepaymentRepository loanRepaymentRepository;
+    @Mock private vn.nhaminh.api.loan.LoanService loanService;
     @InjectMocks private PlanningService planningService;
 
     private final User user = new User("member", "Member", null, null, "encoded", true);
@@ -80,9 +81,9 @@ class PlanningServiceTest {
         when(transactionService.create(eq("member"), any(TransactionRequest.class))).thenReturn(created);
         when(transactionRepository.getReferenceById(99L)).thenReturn(org.mockito.Mockito.mock(FamilyTransaction.class));
 
-        TransactionView result = planningService.payPlanned("member", 3L);
+        var result = planningService.payPlanned("member", 3L);
 
-        assertEquals(99L, result.id());
+        assertEquals(null, result.loanId());
         assertEquals(PlannedExpense.Status.PAID, planned.getStatus());
         verify(transactionService).create(eq("member"), eq(new TransactionRequest(
                 TransactionType.EXPENSE, 6L, new BigDecimal("5000000"), "Học phí kỳ 2", LocalDate.now(), null)));
@@ -91,6 +92,47 @@ class PlanningServiceTest {
         ResponseStatusException again = assertThrows(ResponseStatusException.class,
                 () -> planningService.payPlanned("member", 3L));
         assertEquals(HttpStatus.CONFLICT, again.getStatusCode());
+    }
+
+    @Test
+    void payingLoanRepaymentRecordsRepaymentOnThatLoanInsteadOfExpense() {
+        vn.nhaminh.api.loan.Loan loan = org.mockito.Mockito.mock(vn.nhaminh.api.loan.Loan.class);
+        when(loan.getId()).thenReturn(8L);
+        when(loan.getLenderName()).thenReturn("Bố mẹ");
+        PlannedExpense planned = new PlannedExpense(
+                family, null, null, loan, user, new BigDecimal("1000000"), "Trả nợ bố mẹ tháng 12", LocalDate.now().plusDays(3));
+        when(currentFamily.findFamily("member")).thenReturn(family);
+        when(currentFamily.findUser("member")).thenReturn(user);
+        when(plannedRepository.findByIdAndFamily_Id(4L, null)).thenReturn(Optional.of(planned));
+        when(loanService.recordRepayment(user, loan, new BigDecimal("1000000"), LocalDate.now(), "Trả nợ bố mẹ tháng 12"))
+                .thenReturn(org.mockito.Mockito.mock(vn.nhaminh.api.loan.LoanRepayment.class));
+
+        var result = planningService.payPlanned("member", 4L);
+
+        assertEquals(8L, result.loanId());
+        assertEquals("Bố mẹ", result.loanName());
+        assertEquals(PlannedExpense.Status.PAID, planned.getStatus());
+        verify(transactionService, never()).create(any(), any());
+    }
+
+    @Test
+    void cannotScheduleMoreThanUnscheduledDebt() {
+        vn.nhaminh.api.loan.Loan loan = org.mockito.Mockito.mock(vn.nhaminh.api.loan.Loan.class);
+        when(loan.getId()).thenReturn(8L);
+        when(loan.getBorrowedOn()).thenReturn(LocalDate.now().minusMonths(1));
+        when(currentFamily.findUser("member")).thenReturn(user);
+        when(currentFamily.findFamily(user)).thenReturn(family);
+        when(loanService.findLoan(family, 8L)).thenReturn(loan);
+        // Còn nợ 3tr, đã lên lịch trả 2,5tr → chỉ được lên lịch thêm 500k.
+        when(loanService.remainingOf(loan)).thenReturn(new BigDecimal("3000000"));
+        when(plannedRepository.sumPendingByLoan(8L, -1L)).thenReturn(new BigDecimal("2500000"));
+
+        ResponseStatusException exception = assertThrows(ResponseStatusException.class,
+                () -> planningService.createPlanned("member", new PlannedExpenseRequest(
+                        null, null, new BigDecimal("1000000"), "Trả nợ", LocalDate.now().plusDays(5), 8L)));
+
+        assertEquals(HttpStatus.BAD_REQUEST, exception.getStatusCode());
+        verify(plannedRepository, never()).save(any());
     }
 
     @Test

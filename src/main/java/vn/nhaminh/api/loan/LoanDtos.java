@@ -29,7 +29,7 @@ public final class LoanDtos {
 
     public record RepaymentView(Long id, BigDecimal amount, LocalDate paidOn, String note) {}
 
-    /** remaining = amount − repaid; paidOff khi đã trả hết. */
+    /** remaining = amount − repaid; paidOff khi đã trả hết; scheduled = đã lên lịch trả (chưa trả). */
     public record LoanView(
             Long id,
             Loan.LenderType lenderType,
@@ -43,6 +43,8 @@ public final class LoanDtos {
             BigDecimal repaid,
             BigDecimal remaining,
             boolean paidOff,
+            /** Tổng tiền đã lên lịch trả trong "Khoản sắp phải chi" nhưng chưa trả. */
+            BigDecimal scheduled,
             List<RepaymentView> repayments) {}
 
     /** totalDebt: tổng tiền còn nợ của mọi khoản vay. */

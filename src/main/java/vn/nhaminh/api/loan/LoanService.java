@@ -17,25 +17,30 @@ import vn.nhaminh.api.loan.LoanDtos.LoanRequest;
 import vn.nhaminh.api.loan.LoanDtos.LoanView;
 import vn.nhaminh.api.loan.LoanDtos.RepaymentRequest;
 import vn.nhaminh.api.loan.LoanDtos.RepaymentView;
+import vn.nhaminh.api.planning.PlannedExpenseRepository;
 import vn.nhaminh.api.user.User;
 
 /**
  * Khoản vay & trả nợ. Còn nợ mỗi khoản = số tiền vay − tổng các lần đã trả.
  * Tiền vay được tính là tiền vào ví (ngày vay), tiền trả nợ là tiền rời khỏi ví (ngày trả).
+ * Lần trả nợ có thể được ghi trực tiếp ở đây, hoặc từ một khoản sắp chi loại "trả nợ" khi bấm "Đã trả".
  */
 @Service
 public class LoanService {
     private final CurrentFamilyService currentFamily;
     private final LoanRepository loanRepository;
     private final LoanRepaymentRepository repaymentRepository;
+    private final PlannedExpenseRepository plannedRepository;
 
     public LoanService(
             CurrentFamilyService currentFamily,
             LoanRepository loanRepository,
-            LoanRepaymentRepository repaymentRepository) {
+            LoanRepaymentRepository repaymentRepository,
+            PlannedExpenseRepository plannedRepository) {
         this.currentFamily = currentFamily;
         this.loanRepository = loanRepository;
         this.repaymentRepository = repaymentRepository;
+        this.plannedRepository = plannedRepository;
     }
 
     @Transactional(readOnly = true)
@@ -45,8 +50,13 @@ public class LoanService {
         for (LoanRepayment repayment : repaymentRepository.findByFamily(family.getId())) {
             byLoan.computeIfAbsent(repayment.getLoan().getId(), key -> new ArrayList<>()).add(repayment);
         }
+        Map<Long, BigDecimal> scheduled = new HashMap<>();
+        for (Object[] row : plannedRepository.sumPendingByLoanForFamily(family.getId())) {
+            scheduled.put((Long) row[0], (BigDecimal) row[1]);
+        }
         List<LoanView> loans = loanRepository.findByFamily_IdOrderByBorrowedOnDescIdDesc(family.getId()).stream()
-                .map(loan -> toView(loan, byLoan.getOrDefault(loan.getId(), List.of())))
+                .map(loan -> toView(loan, byLoan.getOrDefault(loan.getId(), List.of()),
+                        scheduled.getOrDefault(loan.getId(), BigDecimal.ZERO)))
                 // Khoản còn nợ lên trước, khoản đã trả hết xuống cuối.
                 .sorted((left, right) -> Boolean.compare(left.paidOff(), right.paidOff()))
                 .toList();
@@ -80,10 +90,12 @@ public class LoanService {
         return overview(username);
     }
 
+    /** Xóa khoản vay cùng mọi lần trả và mọi khoản sắp trả của nó. */
     @Transactional
     public LoanOverview delete(String username, Long id) {
         Family family = currentFamily.findFamily(username);
         Loan loan = findLoan(family, id);
+        plannedRepository.deleteByLoanId(loan.getId());
         repaymentRepository.deleteByLoanId(loan.getId());
         loanRepository.delete(loan);
         return overview(username);
@@ -95,21 +107,38 @@ public class LoanService {
         User user = currentFamily.findUser(username);
         Family family = currentFamily.findFamily(user);
         Loan loan = findLoan(family, id);
-        if (request.paidOn().isAfter(LocalDate.now())) {
+        recordRepayment(user, loan, request.amount(), request.paidOn(), request.note());
+        return overview(username);
+    }
+
+    /**
+     * Ghi một lần trả nợ vào khoản vay (dùng chung cho nút "Trả nợ" và khoản sắp chi loại trả nợ).
+     * Kiểm tra: ngày trả không ở tương lai, không trước ngày vay, không trả quá số còn nợ.
+     */
+    @Transactional
+    public LoanRepayment recordRepayment(User user, Loan loan, BigDecimal amount, LocalDate paidOn, String note) {
+        if (paidOn.isAfter(LocalDate.now())) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Ngày trả không được ở tương lai.");
         }
-        if (request.paidOn().isBefore(loan.getBorrowedOn())) {
+        if (paidOn.isBefore(loan.getBorrowedOn())) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Ngày trả không được trước ngày vay.");
         }
-        BigDecimal remaining = loan.getAmount().subtract(repaymentRepository.sumByLoan(loan.getId()));
+        BigDecimal remaining = remainingOf(loan);
         if (remaining.signum() <= 0) {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "Khoản vay này đã trả hết rồi.");
         }
-        if (request.amount().compareTo(remaining) > 0) {
+        if (amount.compareTo(remaining) > 0) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Số tiền trả lớn hơn số còn nợ.");
         }
-        repaymentRepository.save(new LoanRepayment(loan, user, request.amount(), request.paidOn(), normalize(request.note())));
-        return overview(username);
+        String cleanNote = normalize(note);
+        if (cleanNote != null && cleanNote.length() > 255) cleanNote = cleanNote.substring(0, 255);
+        return repaymentRepository.save(new LoanRepayment(loan, user, amount, paidOn, cleanNote));
+    }
+
+    /** Số tiền còn nợ của một khoản vay. */
+    @Transactional(readOnly = true)
+    public BigDecimal remainingOf(Loan loan) {
+        return loan.getAmount().subtract(repaymentRepository.sumByLoan(loan.getId()));
     }
 
     /** Xóa một lần trả ghi nhầm: số còn nợ tăng lại tương ứng. */
@@ -119,13 +148,21 @@ public class LoanService {
         Loan loan = findLoan(family, loanId);
         LoanRepayment repayment = repaymentRepository.findByIdAndLoan_Id(repaymentId, loan.getId())
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Không tìm thấy lần trả này."));
+        plannedRepository.unlinkRepayment(repayment.getId());
         repaymentRepository.delete(repayment);
         return overview(username);
     }
 
+    /** Khoản vay thuộc gia đình; không có thì báo lỗi. */
+    @Transactional(readOnly = true)
+    public Loan findLoan(Family family, Long id) {
+        return loanRepository.findByIdAndFamily_Id(id, family.getId())
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Không tìm thấy khoản vay."));
+    }
+
     // ---- Hỗ trợ ----
 
-    private static LoanView toView(Loan loan, List<LoanRepayment> repayments) {
+    private static LoanView toView(Loan loan, List<LoanRepayment> repayments, BigDecimal scheduled) {
         BigDecimal repaid = repayments.stream().map(LoanRepayment::getAmount).reduce(BigDecimal.ZERO, BigDecimal::add);
         BigDecimal remaining = loan.getAmount().subtract(repaid).max(BigDecimal.ZERO);
         return new LoanView(
@@ -141,6 +178,7 @@ public class LoanService {
                 repaid,
                 remaining,
                 remaining.signum() == 0,
+                scheduled,
                 repayments.stream()
                         .map(r -> new RepaymentView(r.getId(), r.getAmount(), r.getPaidOn(), r.getNote()))
                         .toList());
@@ -157,11 +195,6 @@ public class LoanService {
                 && request.installmentAmount().compareTo(request.amount()) > 0) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Số tiền trả mỗi lần không được lớn hơn số tiền vay.");
         }
-    }
-
-    private Loan findLoan(Family family, Long id) {
-        return loanRepository.findByIdAndFamily_Id(id, family.getId())
-                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Không tìm thấy khoản vay."));
     }
 
     private static String normalize(String note) {

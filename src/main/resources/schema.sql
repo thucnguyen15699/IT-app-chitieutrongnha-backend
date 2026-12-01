@@ -464,6 +464,58 @@ CREATE TABLE IF NOT EXISTS `loan_repayments` (
   CONSTRAINT `fk_loan_repayments_creator` FOREIGN KEY (`created_by`) REFERENCES `users` (`id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
+-- Khoản sắp chi loại "trả nợ": gắn với một khoản vay (loan_id), không cần danh mục chi.
+-- Khi "Đã trả", lần trả nợ được ghi vào loan_repayments và liên kết qua paid_repayment_id.
+ALTER TABLE `planned_expenses` MODIFY COLUMN `category_id` BIGINT DEFAULT NULL;
+
+SET @planned_loan_column_sql = IF(
+  (SELECT COUNT(*) FROM `information_schema`.`columns`
+   WHERE `table_schema` = DATABASE()
+     AND `table_name` = 'planned_expenses'
+     AND `column_name` = 'loan_id') = 0,
+  'ALTER TABLE `planned_expenses` ADD COLUMN `loan_id` BIGINT DEFAULT NULL AFTER `target_id`',
+  'SELECT 1'
+);
+PREPARE `add_planned_loan_column_statement` FROM @planned_loan_column_sql;
+EXECUTE `add_planned_loan_column_statement`;
+DEALLOCATE PREPARE `add_planned_loan_column_statement`;
+
+SET @planned_repayment_column_sql = IF(
+  (SELECT COUNT(*) FROM `information_schema`.`columns`
+   WHERE `table_schema` = DATABASE()
+     AND `table_name` = 'planned_expenses'
+     AND `column_name` = 'paid_repayment_id') = 0,
+  'ALTER TABLE `planned_expenses` ADD COLUMN `paid_repayment_id` BIGINT DEFAULT NULL AFTER `paid_transaction_id`',
+  'SELECT 1'
+);
+PREPARE `add_planned_repayment_column_statement` FROM @planned_repayment_column_sql;
+EXECUTE `add_planned_repayment_column_statement`;
+DEALLOCATE PREPARE `add_planned_repayment_column_statement`;
+
+SET @planned_loan_fk_sql = IF(
+  (SELECT COUNT(*) FROM `information_schema`.`table_constraints`
+   WHERE `table_schema` = DATABASE()
+     AND `table_name` = 'planned_expenses'
+     AND `constraint_name` = 'fk_planned_loan') = 0,
+  'ALTER TABLE `planned_expenses` ADD CONSTRAINT `fk_planned_loan` FOREIGN KEY (`loan_id`) REFERENCES `loans` (`id`)',
+  'SELECT 1'
+);
+PREPARE `add_planned_loan_fk_statement` FROM @planned_loan_fk_sql;
+EXECUTE `add_planned_loan_fk_statement`;
+DEALLOCATE PREPARE `add_planned_loan_fk_statement`;
+
+SET @planned_repayment_fk_sql = IF(
+  (SELECT COUNT(*) FROM `information_schema`.`table_constraints`
+   WHERE `table_schema` = DATABASE()
+     AND `table_name` = 'planned_expenses'
+     AND `constraint_name` = 'fk_planned_repayment') = 0,
+  'ALTER TABLE `planned_expenses` ADD CONSTRAINT `fk_planned_repayment` FOREIGN KEY (`paid_repayment_id`) REFERENCES `loan_repayments` (`id`)',
+  'SELECT 1'
+);
+PREPARE `add_planned_repayment_fk_statement` FROM @planned_repayment_fk_sql;
+EXECUTE `add_planned_repayment_fk_statement`;
+DEALLOCATE PREPARE `add_planned_repayment_fk_statement`;
+
 CREATE TABLE IF NOT EXISTS `family_budgets` (
   `id` BIGINT NOT NULL AUTO_INCREMENT,
   `family_id` BIGINT NOT NULL,

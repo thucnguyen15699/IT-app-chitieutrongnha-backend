@@ -20,7 +20,6 @@ import vn.nhaminh.api.planning.PlanningDtos.PlannedExpenseView;
 import vn.nhaminh.api.planning.PlanningDtos.PlanningSummary;
 import vn.nhaminh.api.planning.PlanningDtos.SavingsGoalRequest;
 import vn.nhaminh.api.planning.PlanningDtos.SavingsGoalView;
-import vn.nhaminh.api.transaction.TransactionDtos.TransactionView;
 
 @RestController
 @RequestMapping("/api")
@@ -63,7 +62,7 @@ public class PlanningController {
     }
 
     @PostMapping("/planned-expenses/{id}/pay")
-    public TransactionView payPlanned(Authentication authentication, @PathVariable Long id) {
+    public PlannedExpenseView payPlanned(Authentication authentication, @PathVariable Long id) {
         return planningService.payPlanned(authentication.getName(), id);
     }
 
