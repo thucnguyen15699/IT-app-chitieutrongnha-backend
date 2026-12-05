@@ -55,7 +55,9 @@ public class SecurityConfig {
         configuration.setAllowedHeaders(Arrays.asList("Authorization", "Content-Type", "X-Family-Id"));
         configuration.setAllowCredentials(false);
         UrlBasedCorsConfigurationSource source = new UrlBasedCorsConfigurationSource();
-        source.registerCorsConfiguration("/**", configuration);
+        // Chỉ áp CORS cho API. File giao diện (js, css, icon) luôn cùng nguồn, không cần CORS;
+        // áp cho "/**" thì sau proxy/tunnel (https → http) trình duyệt bị 403 khi tải JS.
+        source.registerCorsConfiguration("/api/**", configuration);
         return source;
     }
 }
