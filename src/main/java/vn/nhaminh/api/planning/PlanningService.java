@@ -4,9 +4,11 @@ import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.time.YearMonth;
 import java.time.format.DateTimeParseException;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.TreeMap;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -26,6 +28,7 @@ import vn.nhaminh.api.planning.PlanningDtos.PlanningSummary;
 import vn.nhaminh.api.planning.PlanningDtos.SavingsGoalRequest;
 import vn.nhaminh.api.planning.PlanningDtos.SavingsGoalView;
 import vn.nhaminh.api.planning.PlanningDtos.WalletBreakdown;
+import vn.nhaminh.api.planning.PlanningDtos.WalletMonth;
 import vn.nhaminh.api.transaction.ExpenseCategory;
 import vn.nhaminh.api.transaction.ExpenseCategoryRepository;
 import vn.nhaminh.api.transaction.FamilyTransactionRepository;
@@ -284,12 +287,18 @@ public class PlanningService {
                 walletNow(familyId, pending));
     }
 
+    /** Số tháng đã qua hiển thị trong bảng ví theo tháng (không tính tháng hiện tại). */
+    private static final int WALLET_PAST_MONTHS = 6;
+
     /**
-     * Tiền trong ví HIỆN TẠI: cộng dồn mọi giao dịch đến hết hôm nay, rồi trừ các khoản sắp chi.
+     * Tiền trong ví HIỆN TẠI: cộng dồn mọi giao dịch đến hết hôm nay (tiền vay cộng vào ngày vay,
+     * tiền trả nợ trừ ra ngày trả — trả nợ không làm mất khoản tiền vay đã vào ví).
+     * Khoản sắp chi KHÔNG bị trừ trước; chúng được trừ dần theo tháng đến hạn trong bảng ví theo tháng.
      * Không phụ thuộc tháng đang xem, nên chuyển sang tháng khác vẫn là một con số.
      */
     private WalletBreakdown walletNow(Long familyId, BigDecimal pending) {
-        LocalDate tomorrow = LocalDate.now().plusDays(1);
+        LocalDate today = LocalDate.now();
+        LocalDate tomorrow = today.plusDays(1);
         BigDecimal income = transactionRepository.sumByTypeBefore(familyId, TransactionType.INCOME, tomorrow.atStartOfDay());
         BigDecimal expense = transactionRepository.sumByTypeBefore(familyId, TransactionType.EXPENSE, tomorrow.atStartOfDay());
         BigDecimal deposited = contributionRepository.sumByFamilyTypeBefore(familyId, SavingsContribution.Type.DEPOSIT, tomorrow);
@@ -298,9 +307,59 @@ public class PlanningService {
         BigDecimal gold = goldPurchaseRepository.sumCostBefore(familyId, tomorrow);
         BigDecimal borrowed = loanRepository.sumBorrowedBefore(familyId, tomorrow);
         BigDecimal repaid = loanRepaymentRepository.sumRepaidBefore(familyId, tomorrow);
-        BigDecimal balance = income.subtract(expense).subtract(pending).subtract(savingsNet).subtract(gold)
+        BigDecimal balance = income.subtract(expense).subtract(savingsNet).subtract(gold)
                 .add(borrowed).subtract(repaid);
-        return new WalletBreakdown(income, expense, pending, savingsNet, gold, borrowed, repaid, balance);
+        return new WalletBreakdown(income, expense, pending, savingsNet, gold, borrowed, repaid, balance,
+                balance.subtract(pending), walletMonths(familyId, today, balance));
+    }
+
+    /**
+     * Ví cuối mỗi tháng: các tháng đã qua là số dư thật; tháng này và các tháng tới là dự kiến
+     * (tiền đang có trừ dần các khoản sắp chi theo tháng đến hạn, chưa tính khoản thu mới).
+     */
+    private List<WalletMonth> walletMonths(Long familyId, LocalDate today, BigDecimal balanceNow) {
+        YearMonth current = YearMonth.from(today);
+        List<WalletMonth> months = new ArrayList<>();
+        for (int back = WALLET_PAST_MONTHS; back >= 1; back--) {
+            YearMonth month = current.minusMonths(back);
+            LocalDate nextStart = month.plusMonths(1).atDay(1);
+            BigDecimal end = cashBefore(familyId, nextStart);
+            // Bỏ các tháng đầu khi gia đình chưa ghi chép gì.
+            if (months.isEmpty() && end.signum() == 0 && !hasActivityBefore(familyId, nextStart)) continue;
+            months.add(new WalletMonth(month.toString(), BigDecimal.ZERO, end, false));
+        }
+        TreeMap<YearMonth, BigDecimal> dueByMonth = new TreeMap<>();
+        for (PlannedExpense planned : plannedRepository.findByFamilyAndStatus(familyId, PlannedExpense.Status.PENDING)) {
+            YearMonth due = YearMonth.from(planned.getDueOn());
+            if (due.isBefore(current)) due = current; // quá hạn mà chưa ghi: tính vào tháng này
+            dueByMonth.merge(due, planned.getAmount(), BigDecimal::add);
+        }
+        YearMonth last = dueByMonth.isEmpty() ? current : dueByMonth.lastKey();
+        BigDecimal running = balanceNow;
+        for (YearMonth month = current; !month.isAfter(last); month = month.plusMonths(1)) {
+            BigDecimal due = dueByMonth.getOrDefault(month, BigDecimal.ZERO);
+            running = running.subtract(due);
+            months.add(new WalletMonth(month.toString(), due, running, true));
+        }
+        return months;
+    }
+
+    /** Tiền trong ví tính đến trước ngày :before (không trừ khoản sắp chi). */
+    private BigDecimal cashBefore(Long familyId, LocalDate before) {
+        return transactionRepository.sumByTypeBefore(familyId, TransactionType.INCOME, before.atStartOfDay())
+                .subtract(transactionRepository.sumByTypeBefore(familyId, TransactionType.EXPENSE, before.atStartOfDay()))
+                .subtract(contributionRepository.sumByFamilyTypeBefore(familyId, SavingsContribution.Type.DEPOSIT, before))
+                .add(contributionRepository.sumByFamilyTypeBefore(familyId, SavingsContribution.Type.WITHDRAW, before))
+                .subtract(goldPurchaseRepository.sumCostBefore(familyId, before))
+                .add(loanRepository.sumBorrowedBefore(familyId, before))
+                .subtract(loanRepaymentRepository.sumRepaidBefore(familyId, before));
+    }
+
+    /** Đã có khoản thu/chi hoặc khoản vay nào trước ngày :before chưa. */
+    private boolean hasActivityBefore(Long familyId, LocalDate before) {
+        return transactionRepository.sumByTypeBefore(familyId, TransactionType.INCOME, before.atStartOfDay()).signum() != 0
+                || transactionRepository.sumByTypeBefore(familyId, TransactionType.EXPENSE, before.atStartOfDay()).signum() != 0
+                || loanRepository.sumBorrowedBefore(familyId, before).signum() != 0;
     }
 
     // ================= Hỗ trợ =================

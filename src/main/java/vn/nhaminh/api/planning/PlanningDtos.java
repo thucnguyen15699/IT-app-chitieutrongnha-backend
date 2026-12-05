@@ -92,8 +92,11 @@ public final class PlanningDtos {
             WalletBreakdown wallet) {}
 
     /**
-     * Công thức tiền trong ví (tính đến hôm nay):
-     * balance = income − expense − pending − savingsNet − gold + borrowed − repaid.
+     * Công thức tiền trong ví (tính đến hôm nay) — số tiền THẬT đang có:
+     * balance = income − expense − savingsNet − gold + borrowed − repaid.
+     * Tiền vay luôn được giữ là tiền đã vào ví (ngày vay); mỗi lần trả nợ chỉ trừ đúng số đã trả (ngày trả).
+     * Khoản sắp chi KHÔNG bị trừ trước vào balance; afterPending = balance − pending (nếu chi hết các khoản đó).
+     * months: số dư ví cuối mỗi tháng (vài tháng gần đây + các tháng tới có khoản sắp chi), để thấy tháng nào bị âm.
      */
     public record WalletBreakdown(
             BigDecimal income,
@@ -103,5 +106,15 @@ public final class PlanningDtos {
             BigDecimal gold,
             BigDecimal borrowed,
             BigDecimal repaid,
-            BigDecimal balance) {}
+            BigDecimal balance,
+            BigDecimal afterPending,
+            List<WalletMonth> months) {}
+
+    /**
+     * Ví cuối một tháng (month = YYYY-MM).
+     * projected = false: số dư thật đến cuối tháng (tháng đã qua).
+     * projected = true: dự kiến = tiền đang có − các khoản sắp chi đến hạn tới hết tháng đó (chưa tính thu mới).
+     * pendingDue: tổng khoản sắp chi đến hạn trong tháng (tháng hiện tại gồm cả khoản quá hạn).
+     */
+    public record WalletMonth(String month, BigDecimal pendingDue, BigDecimal endBalance, boolean projected) {}
 }

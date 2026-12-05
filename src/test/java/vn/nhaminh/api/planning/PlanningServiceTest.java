@@ -171,7 +171,8 @@ class PlanningServiceTest {
         when(loanRepaymentRepository.sumRepaidInPeriod(eq(null), any(), any())).thenReturn(new BigDecimal("2000000"));
         when(loanRepository.sumBorrowed(null)).thenReturn(new BigDecimal("8000000"));
         when(loanRepaymentRepository.sumRepaid(null)).thenReturn(new BigDecimal("3000000"));
-        // Đến hôm nay: thu 20tr, chi 12tr, gửi 1tr, vàng 0, vay 3tr, trả 1tr, sắp chi 7tr → ví còn 2tr.
+        // Đến hôm nay: thu 20tr, chi 12tr, gửi 1tr, vàng 0, vay 3tr, trả 1tr → ví đang có 9tr.
+        // Sắp chi 7tr không bị trừ trước: nếu chi hết thì còn 2tr.
         when(transactionRepository.sumByTypeBefore(eq(null), eq(TransactionType.INCOME), any())).thenReturn(new BigDecimal("20000000"));
         when(transactionRepository.sumByTypeBefore(eq(null), eq(TransactionType.EXPENSE), any())).thenReturn(new BigDecimal("12000000"));
         when(contributionRepository.sumByFamilyTypeBefore(eq(null), eq(SavingsContribution.Type.DEPOSIT), any())).thenReturn(new BigDecimal("1000000"));
@@ -184,13 +185,54 @@ class PlanningServiceTest {
 
         assertEquals(new BigDecimal("3000000"), summary.loanNetInMonth());
         assertEquals(new BigDecimal("5000000"), summary.totalDebt());
-        assertEquals(new BigDecimal("2000000"), summary.wallet().balance());
+        assertEquals(new BigDecimal("9000000"), summary.wallet().balance());
         assertEquals(new BigDecimal("7000000"), summary.wallet().pending());
+        assertEquals(new BigDecimal("2000000"), summary.wallet().afterPending());
 
         assertEquals(new BigDecimal("7000000"), summary.pendingTotal());
         assertEquals(2L, summary.pendingCount());
         assertEquals(new BigDecimal("2500000"), summary.savingsNetInMonth());
         assertEquals(new BigDecimal("7500000"), summary.totalSaved());
         assertEquals(new BigDecimal("30000000"), summary.goldSpentInMonth());
+    }
+
+    @Test
+    void walletKeepsBorrowedMoneyAfterRepayingAndShowsNegativeMonths() {
+        when(currentFamily.findFamily("member")).thenReturn(family);
+        when(contributionRepository.sumByFamilyTypeAndPeriod(eq(null), any(), any(), any())).thenReturn(BigDecimal.ZERO);
+        when(contributionRepository.sumByGoalAndType((Long) null)).thenReturn(List.of());
+        when(plannedRepository.sumByFamilyAndStatus(null, PlannedExpense.Status.PENDING)).thenReturn(new BigDecimal("11000000"));
+        when(goldPurchaseRepository.sumCostInPeriod(eq(null), any(), any())).thenReturn(BigDecimal.ZERO);
+        when(loanRepository.sumBorrowedInPeriod(eq(null), any(), any())).thenReturn(BigDecimal.ZERO);
+        when(loanRepaymentRepository.sumRepaidInPeriod(eq(null), any(), any())).thenReturn(BigDecimal.ZERO);
+        when(loanRepository.sumBorrowed(null)).thenReturn(new BigDecimal("12000000"));
+        when(loanRepaymentRepository.sumRepaid(null)).thenReturn(new BigDecimal("6000000"));
+        // Thu 10tr, chi 8tr, vay 12tr, đã trả 6tr → ví đang có 8tr (khoản vay 12tr vẫn được tính).
+        when(transactionRepository.sumByTypeBefore(eq(null), eq(TransactionType.INCOME), any())).thenReturn(new BigDecimal("10000000"));
+        when(transactionRepository.sumByTypeBefore(eq(null), eq(TransactionType.EXPENSE), any())).thenReturn(new BigDecimal("8000000"));
+        when(contributionRepository.sumByFamilyTypeBefore(eq(null), any(), any())).thenReturn(BigDecimal.ZERO);
+        when(goldPurchaseRepository.sumCostBefore(eq(null), any())).thenReturn(BigDecimal.ZERO);
+        when(loanRepository.sumBorrowedBefore(eq(null), any())).thenReturn(new BigDecimal("12000000"));
+        when(loanRepaymentRepository.sumRepaidBefore(eq(null), any())).thenReturn(new BigDecimal("6000000"));
+        // Tháng sau trả nợ nốt 6tr, tháng sau nữa phải chi 5tr → tháng sau nữa ví âm 3tr.
+        LocalDate nextMonth = LocalDate.now().plusMonths(1).withDayOfMonth(5);
+        when(plannedRepository.findByFamilyAndStatus(null, PlannedExpense.Status.PENDING)).thenReturn(List.of(
+                new PlannedExpense(family, null, null, org.mockito.Mockito.mock(vn.nhaminh.api.loan.Loan.class), user,
+                        new BigDecimal("6000000"), "Trả nốt", nextMonth),
+                new PlannedExpense(family, null, null, user, new BigDecimal("5000000"), "Học phí", nextMonth.plusMonths(1))));
+
+        var wallet = planningService.summary("member", null).wallet();
+
+        assertEquals(new BigDecimal("8000000"), wallet.balance());
+        assertEquals(new BigDecimal("-3000000"), wallet.afterPending());
+        var months = wallet.months();
+        var last3 = months.subList(months.size() - 3, months.size());
+        assertEquals(java.time.YearMonth.now().toString(), last3.get(0).month());
+        assertEquals(new BigDecimal("8000000"), last3.get(0).endBalance());
+        assertEquals(new BigDecimal("2000000"), last3.get(1).endBalance());
+        assertEquals(new BigDecimal("-3000000"), last3.get(2).endBalance());
+        assertEquals(true, last3.get(2).projected());
+        // Tháng đã qua: số dư thật (ở đây dữ liệu giả như nhau nên cũng là 8tr).
+        assertEquals(false, months.get(0).projected());
     }
 }
