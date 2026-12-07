@@ -81,6 +81,7 @@ vn\nhaminh\api\loan\LoanRepository.class
 vn\nhaminh\api\admin\AdminDtos$FamilySummary.class
 vn\nhaminh\api\planning\PlanningDtos$PlanningSummary.class
 vn\nhaminh\api\planning\PlanningDtos$SavingsGoalRequest.class
+vn\nhaminh\api\planning\PlanningDtos$WalletMonth.class
 vn\nhaminh\api\user\UserRepository.class
 vn\nhaminh\api\auth\Permission.class
 vn\nhaminh\api\family\FamilyDtos$InviteRequest.class
